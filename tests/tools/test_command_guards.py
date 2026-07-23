@@ -178,6 +178,60 @@ class TestTirithAllowDangerous:
         assert cb.call_args[1]["allow_permanent"] is True
 
 
+class TestSensitivePathWriteApprovalBoundary:
+    """The combined guard prompts for writes, never for unrelated reads."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf evidence | tee /tmp/evidence.txt\ncat ~/.ssh/config",
+            "cat ~/.ssh/config; printf evidence > /tmp/evidence.txt",
+            "printf evidence | tee /tmp/evidence.txt | cat ~/.ssh/config",
+        ],
+    )
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_read_with_safe_write_does_not_prompt(
+        self, mock_tirith, command
+    ):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        cb = MagicMock(return_value="deny")
+
+        with patch.object(approval_module, "_get_approval_mode", return_value="manual"):
+            result = check_all_command_guards(
+                command, "local", approval_callback=cb
+            )
+
+        assert result["approved"] is True
+        cb.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf evidence | tee ~/.ssh/authorized_keys",
+            "printf evidence > ~/.ssh/authorized_keys",
+            "{ printf evidence; } >> \"${HERMES_HOME}/.env\"",
+            "printf evidence | tee /tmp/evidence ~/.ssh/authorized_keys | wc -c",
+            "printf evidence > /tmp/evidence; printf x > ~/.bashrc",
+            "printf evidence > /tmp/evidence\nprintf x > ~/.ssh/authorized_keys",
+        ],
+    )
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_write_is_denied_without_approval(
+        self, mock_tirith, command
+    ):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        cb = MagicMock(return_value="deny")
+
+        with patch.object(approval_module, "_get_approval_mode", return_value="manual"):
+            result = check_all_command_guards(
+                command, "local", approval_callback=cb
+            )
+
+        assert result["approved"] is False
+        cb.assert_called_once()
+        assert cb.call_args.kwargs["allow_permanent"] is True
+
+
 # ---------------------------------------------------------------------------
 # tirith warn + safe command
 # ---------------------------------------------------------------------------
