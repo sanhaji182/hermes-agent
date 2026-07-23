@@ -25,6 +25,7 @@ from typing import Optional
 from hermes_cli.config import cfg_get
 
 from tools.interrupt import is_interrupted
+from tools.shell_effects import iter_shell_write_sinks
 from utils import env_var_enabled, is_truthy_value
 
 logger = logging.getLogger(__name__)
@@ -771,10 +772,6 @@ DANGEROUS_PATTERNS = [
     # `echo <base64> | openssl base64 -d | bash` decodes arbitrary commands.
     (r'\bopenssl\b.*\b(?:base64|enc)\b[^|]*\s+-[dD]\b[^|]*\|\s*\b(bash|sh|zsh|ksh|dash)\b',
      "pipe openssl-decoded content to shell (possible command obfuscation)"),
-    (rf'\btee\b.*["\']?{_SENSITIVE_WRITE_TARGET}', "overwrite system file via tee"),
-    (rf'>>?\s*["\']?{_SENSITIVE_WRITE_TARGET}', "overwrite system file via redirection"),
-    (rf'\btee\b.*["\']?{_PROJECT_SENSITIVE_WRITE_TARGET}["\']?{_WRITE_TARGET_BOUNDARY}', "overwrite project env/config via tee"),
-    (rf'>>?\s*["\']?{_PROJECT_SENSITIVE_WRITE_TARGET}["\']?{_WRITE_TARGET_BOUNDARY}', "overwrite project env/config via redirection"),
     (r'\bxargs\s+.*\brm\b', "xargs with rm"),
     # find -exec rm / -execdir rm — the -execdir variant (same semantics,
     # runs in the directory of each match) was previously missed. Claude
@@ -846,48 +843,7 @@ DANGEROUS_PATTERNS = [
     # directly against the service label (commonly `ai.hermes.gateway`).
     # Catch the operations that stop, restart, or unload it.
     (r'\blaunchctl\s+(stop|kickstart|bootout|unload|kill|disable|remove)\b.*\b(hermes|ai\.hermes)\b', "stop/restart hermes launchd service (kills running agents)"),
-    # File copy/move/edit into sensitive system paths (/etc/ and macOS
-    # /private/etc/ mirror).
-    (rf'\b(cp|mv|install)\b.*\s{_SYSTEM_CONFIG_PATH}', "copy/move file into system config path"),
-    (rf'\b(cp|mv|install)\b.*\s["\']?{_PROJECT_SENSITIVE_WRITE_TARGET}["\']?{_COMMAND_TAIL}', "overwrite project env/config file"),
-    # cp/mv/install OVERWRITING a sensitive credential/SSH/shell-rc/Hermes file.
-    # The tee/redirection patterns above already gate _SENSITIVE_WRITE_TARGET
-    # (~/.ssh/*, ~/.netrc/.pgpass/.npmrc/.pypirc, shell rc files,
-    # ~/.hermes/config.yaml/.env), but cp/mv/install was only paired for /etc and
-    # project-relative env/config — so `cp evil ~/.ssh/authorized_keys` (key
-    # implant), `cp creds ~/.netrc`, and `cp evil ~/.bashrc` (login-time command
-    # injection) slipped through with auto-approve. Same unpaired-door rationale
-    # as #14639 / the sed-tee-redirect pairing on these targets.
-    # Anchor the sensitive target to the command tail so this fires on the
-    # DESTINATION (last arg) only — `cp evil ~/.ssh/authorized_keys` is gated,
-    # but reading OUT of a sensitive path (`cp ~/.ssh/config /tmp/x`) stays safe.
-    # The trailing `[^\s"\']*` consumes the rest of the destination filename
-    # (e.g. `authorized_keys` after the `~/.ssh/` fragment).
-    (rf'\b(cp|mv|install)\b.*\s["\']?{_SENSITIVE_WRITE_TARGET}[^\s"\']*["\']?{_COMMAND_TAIL}', "copy/move file into sensitive credential/SSH/shell-rc path"),
-    # In-place edits mutate the target file directly, bypassing redirection,
-    # tee, and copy/move/install coverage. Gate the same user-controlled
-    # startup/credential files so `sed -i ... ~/.bashrc` and `perl -i ...
-    # ~/.ssh/authorized_keys` cannot silently plant login commands or keys.
-    (rf'\bsed\s+-[^\s]*i.*(?:{_USER_SENSITIVE_WRITE_TARGET})[^\s"\']*', "in-place edit of sensitive credential/SSH/shell-rc path"),
-    (rf'\bsed\s+--in-place\b.*(?:{_USER_SENSITIVE_WRITE_TARGET})[^\s"\']*', "in-place edit of sensitive credential/SSH/shell-rc path (long flag)"),
-    (rf'\b(?:perl|ruby)\b.*(?:^|\s)-[^\s]*i\b.*(?:{_USER_SENSITIVE_WRITE_TARGET})[^\s"\']*', "in-place edit of sensitive credential/SSH/shell-rc path (perl/ruby)"),
-    (rf'\bsed\s+-[^\s]*i.*\s{_SYSTEM_CONFIG_PATH}', "in-place edit of system config"),
-    (rf'\bsed\s+--in-place\b.*\s{_SYSTEM_CONFIG_PATH}', "in-place edit of system config (long flag)"),
-    # In-place edit of a Hermes-managed security file (~/.hermes/config.yaml or
-    # .env). sed -i bypasses the redirection/tee patterns above because it
-    # mutates the file directly. Pairs the file_tools write_file/patch deny so
-    # the terminal side is not an open door. See #14639.
-    (rf'\bsed\s+-[^\s]*i.*(?:{_HERMES_CONFIG_PATH}|{_HERMES_ENV_PATH})', "in-place edit of Hermes config/env"),
-    (rf'\bsed\s+--in-place\b.*(?:{_HERMES_CONFIG_PATH}|{_HERMES_ENV_PATH})', "in-place edit of Hermes config/env (long flag)"),
-    # perl -i and ruby -i perform the same in-place mutation as sed -i but are
-    # not caught by the -e/-c script-execution pattern above (which targets code
-    # evaluation, not file mutation). Pairs the sed -i coverage from #14639.
-    # The -i flag can appear as its own token after other flags
-    # (`perl -p -i -e ... config.yaml`), combined (`perl -pi -e`), or with a
-    # backup suffix (`perl -i.bak`). Match any flag token containing `i`
-    # anywhere in the args, not just the first token — `perl -e '...'` (code
-    # eval, no -i) does not trip because it has no `-...i` flag token.
-    (rf'\b(?:perl|ruby)\b.*(?:^|\s)-[^\s]*i\b.*(?:{_HERMES_CONFIG_PATH}|{_HERMES_ENV_PATH})', "in-place edit of Hermes config/env (perl/ruby)"),
+
     # Interpreter heredocs are handled by _execution_flag_findings() alongside
     # inline-exec flags; keep only shell heredocs regex-based here.
     # Shell execution via heredoc — `bash <<'EOF' ... EOF` runs arbitrary
@@ -2175,6 +2131,73 @@ def _is_verification_artifact_cleanup(command: str) -> bool:
     return re.fullmatch(r"hermes-(?:verify|ad-hoc)-[A-Za-z0-9_.-]+", basename) is not None
 
 
+def _sensitive_write_description(operation: str, target: str) -> str | None:
+    """Classify one structurally-owned literal write destination."""
+    target_lower = target.lower()
+    if re.match(rf'^(?:{_SENSITIVE_WRITE_TARGET})', target_lower, re.IGNORECASE):
+        if operation == "tee":
+            return "overwrite system file via tee"
+        if operation == "redirection":
+            if re.match(rf'^(?:{_SYSTEM_CONFIG_PATH})', target_lower, re.IGNORECASE):
+                return "overwrite system config"
+            return "overwrite system file via redirection"
+        if operation == "copy":
+            if re.match(rf'^(?:{_SYSTEM_CONFIG_PATH})', target_lower, re.IGNORECASE):
+                return "copy/move file into system config path"
+            return "copy/move file into sensitive credential/SSH/shell-rc path"
+        if operation.startswith("in-place"):
+            if re.match(
+                rf'^(?:{_HERMES_CONFIG_PATH}|{_HERMES_ENV_PATH})',
+                target_lower,
+                re.IGNORECASE,
+            ):
+                if operation == "in-place-sed-long":
+                    return "in-place edit of Hermes config/env (long flag)"
+                if operation == "in-place-perl-ruby":
+                    return "in-place edit of Hermes config/env (perl/ruby)"
+                return "in-place edit of Hermes config/env"
+            if re.match(rf'^(?:{_SYSTEM_CONFIG_PATH})', target_lower, re.IGNORECASE):
+                if operation == "in-place-sed-long":
+                    return "in-place edit of system config (long flag)"
+                return "in-place edit of system config"
+            if operation == "in-place-sed-long":
+                return "in-place edit of sensitive credential/SSH/shell-rc path (long flag)"
+            if operation == "in-place-perl-ruby":
+                return "in-place edit of sensitive credential/SSH/shell-rc path (perl/ruby)"
+            return "in-place edit of sensitive credential/SSH/shell-rc path"
+
+    if (
+        operation in {"tee", "redirection", "copy"}
+        and re.fullmatch(
+            rf'(?:{_PROJECT_SENSITIVE_WRITE_TARGET})',
+            target_lower,
+            re.IGNORECASE,
+        )
+    ):
+        if operation == "tee":
+            return "overwrite project env/config via tee"
+        if operation == "redirection":
+            return "overwrite project env/config via redirection"
+        return "overwrite project env/config file"
+    return None
+
+
+def _detect_sensitive_write_effect(command: str) -> tuple:
+    """Detect sensitive writes without correlating across shell commands."""
+    normalized = _normalize_command_for_detection(command)
+    for sink in iter_shell_write_sinks(normalized):
+        if sink.ambiguous:
+            description = "ambiguous shell write syntax"
+            return (True, description, description)
+        if sink.expandable or sink.target is None:
+            description = "unresolved write destination"
+            return (True, description, description)
+        description = _sensitive_write_description(sink.operation, sink.target)
+        if description:
+            return (True, description, description)
+    return (False, None, None)
+
+
 def detect_dangerous_command(command: str) -> tuple:
     """Check if a command matches any dangerous patterns.
 
@@ -2185,6 +2208,10 @@ def detect_dangerous_command(command: str) -> tuple:
         return (True, _PARSER_LIMIT_DESCRIPTION, _PARSER_LIMIT_DESCRIPTION)
     if _is_verification_artifact_cleanup(command):
         return (False, None, None)
+
+    sensitive_write = _detect_sensitive_write_effect(command)
+    if sensitive_write[0]:
+        return sensitive_write
 
     for command_variant in _command_detection_variants(command):
         command_lower = command_variant.lower()

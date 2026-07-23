@@ -97,6 +97,30 @@ class TestTirithAllowSafeCommand:
         assert result["approved"] is True
 
     @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_safe_tee_then_sensitive_read_does_not_prompt(self, mock_tirith):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        callback = MagicMock(return_value="deny")
+        result = check_all_command_guards(
+            "printf evidence | tee /tmp/evidence\ncat ~/.ssh/config",
+            "local",
+            approval_callback=callback,
+        )
+        assert result["approved"] is True
+        callback.assert_not_called()
+
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_tee_write_prompts(self, mock_tirith):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        callback = MagicMock(return_value="deny")
+        result = check_all_command_guards(
+            "printf x | tee ~/.ssh/authorized_keys",
+            "local",
+            approval_callback=callback,
+        )
+        assert result["approved"] is False
+        callback.assert_called_once()
+
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
     def test_noninteractive_skips_external_scan(self, mock_tirith):
         result = check_all_command_guards("echo hello", "local")
         assert result["approved"] is True
