@@ -18,8 +18,8 @@ expression, not the command string.  ``;``, newlines, ``&&``/``||``/``&``,
 yields one sink (``tee`` -> ``/tmp/evidence``).  The later ``cat`` contributes
 no sink: a read path is not a write destination.  Same for
 ``cat ~/.ssh/config > /tmp/evidence`` (the sink is ``/tmp/evidence``), for a
-``cp``/``sed`` source operand, and for ``<``, ``<<``, ``<<<``, ``>&``/``<&``
-(input/fd operations).
+``cp``/``sed`` source operand, and for ``<``, ``<<``, ``<<<`` (input
+operations), plus ``>&``/``<&`` when they duplicate a descriptor.
 
 Sinks are collected per command, and only for commands whose write destination
 is recoverable from arguments alone: ``tee`` (every non-option operand),
@@ -27,12 +27,27 @@ is recoverable from arguments alone: ``tee`` (every non-option operand),
 plus every operand for ``install -d``), and ``sed``/``perl``/``ruby`` in
 in-place mode (``-i``/``--in-place`` targets, skipping the program operand).
 Output redirections (``>``, ``>>``, ``>|``, ``&>``, ``&>>``, ``<>``, including
-``2>``-style fd prefixes) are sinks for whichever command owns them.
-``command``/``exec``/``nohup``/``setsid``/``time``/``sudo``/``env`` prefixes are
-unwrapped and their assignments joined into the same scope; ``sudo``/``env``
-consume their own options, the other five only skip the bare keyword word, so
-``time -p tee …`` or ``nohup -q tee …`` leave the flag as the command word and
-yield nothing.  ``nice``/``timeout``/``stdbuf`` are not wrapper words at all.
+``2>``-style fd prefixes) are sinks for whichever command owns them.  ``>&``
+is a sink when its target is a file rather than a descriptor (Bash semantics:
+``printf x >& /etc/hosts`` overwrites the file; ``2>&1`` and ``>&-`` do not).
+
+Wrappers are unwrapped and their assignments joined into the same scope:
+``command``, ``exec``, ``nohup``, ``setsid``, ``time``, ``nice``, ``timeout``,
+``stdbuf``, ``sudo``, ``env``.  Each consumes its own options (``sudo -u
+root``, ``nice -n 5``, ``stdbuf -o0``, ``timeout 5`` — the duration is not the
+command), and ``sudo``/``env`` also consume assignments.  ``command -v``/``-V``
+only look a name up and yield nothing.
+
+Wrappers whose argument *is* a command are re-lexed recursively so the write
+behind them keeps its own sink: ``eval``, ``xargs``, ``find -exec``/``-execdir``/
+``-ok``/``-okdir`` (up to the ``;`` or ``+`` terminator), and ``env -S``.  A
+payload nested more than four wrappers deep is reported as an unresolved sink
+rather than dropped.  Reserved words in command position (``do``, ``then``,
+``else``, ``elif``, ``!``, ``if``, ``for``, ``while``, ``until``, ``case``,
+``select``, ``function``, ``done``, ``fi``, ``esac``) are dropped from the unit
+they introduce or close, so ``for f in a; do tee ~/.bashrc; done`` and
+``if true; then tee ~/.bashrc; fi`` keep their sink in both the compact and the
+newline spelling.
 
 Known limits (deliberate, documented rather than guessed):
 
@@ -43,22 +58,10 @@ Known limits (deliberate, documented rather than guessed):
   substitution, backticks, ``${...}`` forms the resolver cannot prove, or a
   variable assigned in an outer/parallel scope — is yielded with
   ``expandable=True``, and the caller fails closed.
-- Writing through a wrapper the lexer does not model — ``xargs``, ``find
-  -exec``, ``eval``, or an interpreter script (``python -c "open(...).write"``)
-  — produces no sink here.  ``bash -c``/``sh -c`` payloads and interpreter
-  ``-e``/``-c`` scripts are gated by the separate shell-``-c``/heredoc and
-  interpreter rules, but ``xargs``/``find -exec``/``eval`` are NOT covered
-  anywhere: a sensitive write behind one of those wrappers is not detected.
-  Widening this lexer to unwrap them is a known gap, not a design choice.
-- Shell keywords are not separators.  ``do``, ``then``, ``else``, ``elif``,
-  ``while``, ``until``, and ``!`` are lexed as ordinary words, so they become
-  the command word of their own unit and hide the command that follows them in
-  the same unit: ``for f in a; do tee ~/.bashrc; done`` and
-  ``if true; then tee ~/.bashrc; fi`` yield no sink, while the newline spelling
-  (``then``/``do`` alone on its unit) does.  Function bodies inherit this.
-- ``>&`` is in the fd-duplication set, so ``printf x >& /etc/hosts`` — a real
-  overwrite in Bash — yields no sink.  ``&>``/``&>>``/``>``/``>>``/``>|``/``<>``
-  are sinks.
+- An interpreter script (``python -c "open(...).write"``) produces no sink
+  here; ``bash -c``/``sh -c`` payloads and interpreter ``-e``/``-c`` scripts
+  are gated by the separate shell-``-c``/heredoc and interpreter rules in
+  ``tools.approval``.
 - A wholly single-quoted operand keeps its literal ``$``/``~`` text and is
   prefixed with ``./`` so ``tee '$HOME/x'`` is treated as a relative filename
   rather than a home expansion.
@@ -80,7 +83,70 @@ from typing import Iterator
 _CONTROL_OPERATORS = {";", "\n", "&", "&&", "|", "||", "|&", "(", ")", "{", "}"}
 _REDIRECTION_OPERATORS = {">", ">>", ">|", "&>", "&>>", "<>", "<", "<<", "<<<", ">&", "<&"}
 _OUTPUT_REDIRECTIONS = {">", ">>", ">|", "&>", "&>>", "<>"}
-_WRAPPERS = {"command", "exec", "nohup", "setsid", "time"}
+# Reserved words that can only appear in command position.  They are not
+# separators in the operator sense, but a word in command position that is one
+# of these starts a new unit: `for f in a; do tee ~/.bashrc; done` puts `do` in
+# front of the real command, and without this the unit's command word would be
+# `do` and the write would be lost.  `while`/`until`/`if`/`case`/`select`/
+# `function` lead a compound command, `do`/`then`/`else`/`elif`/`!` precede its
+# body, and `done`/`fi`/`esac` close it.
+_COMMAND_POSITION_KEYWORDS = {
+    "do",
+    "then",
+    "else",
+    "elif",
+    "while",
+    "until",
+    "!",
+    "if",
+    "for",
+    "case",
+    "select",
+    "function",
+    "done",
+    "fi",
+    "esac",
+}
+# Wrapper words: the word is skipped and the wrapped command is unwrapped.
+# `nice`/`timeout`/`stdbuf` DO execute their argument, so they belong here.
+_WRAPPERS = {
+    "command",
+    "exec",
+    "nohup",
+    "setsid",
+    "time",
+    "nice",
+    "timeout",
+    "stdbuf",
+    "sudo",
+    "env",
+}
+# Options that consume the following word, per wrapper.  Everything else that
+# starts with `-` is skipped on its own (`--opt=value` needs no extra word).
+_WRAPPER_OPTION_ARGS = {
+    "sudo": {"-u", "-g", "-h", "-p", "-C", "--user", "--group", "--host", "--prompt", "--chdir"},
+    "env": {"-u", "--unset", "-C", "--chdir", "-S", "--split-string"},
+    "exec": {"-a"},
+    "time": {"-f", "-o"},
+    "nice": {"-n", "--adjustment"},
+    "timeout": {"-s", "--signal", "-k", "--kill-after"},
+    "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    "xargs": {
+        "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-i", "-l",
+        "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
+        "--delimiter", "--eof", "--arg-file",
+    },
+}
+# Leading positional words a wrapper consumes before the real command:
+# `timeout 5 tee …` — `5` is the duration, `tee` is the command.
+_WRAPPER_LEADING_POSITIONALS = {"timeout": 1}
+# `command -v`/`-V` look a name up instead of executing it.
+_WRAPPER_LOOKUP_ONLY_OPTIONS = {"command": {"-v", "-V"}}
+# `find -exec <cmd> … \;` runs <cmd> with a path substituted for `{}`.  The
+# nested command is re-lexed from its raw words, so a write behind -exec keeps
+# its own sink.  Terminators: `;` (as a word) or `+`.
+_FIND_EXEC_PRIMARIES = {"-exec", "-execdir", "-ok", "-okdir"}
+_MAX_SHELL_EFFECT_DEPTH = 4
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(.*)", re.DOTALL)
 _PARAMETER_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
 
@@ -340,6 +406,16 @@ def _units(tokens: tuple[_Token, ...]) -> Iterator[_Unit]:
                 current = []
             before = token.value
             continue
+        # A reserved word in command position introduces or closes a compound
+        # command; it is not the command itself.  Drop it so the command it
+        # guards (`do tee ~/.bashrc`) keeps its own write sink.
+        if (
+            not current
+            and token.kind == "word"
+            and token.value in _COMMAND_POSITION_KEYWORDS
+        ):
+            before = before or ";"
+            continue
         current.append(token)
     if current:
         yield _Unit(tuple(current), before, None)
@@ -377,26 +453,36 @@ def _command_and_args(words: list[ShellWord]) -> tuple[str | None, list[ShellWor
 
     while index < len(words):
         command = words[index].value.rsplit("/", 1)[-1].lower()
-        if command in _WRAPPERS:
-            index += 1
-            continue
-        if command in {"sudo", "env"}:
-            index += 1
-            while index < len(words):
-                value = words[index].value
-                assignment = _assignment(_Token("word", value, words[index].raw, words[index].expandable))
-                if assignment:
-                    local[assignment[0]] = assignment[1]
+        if command not in _WRAPPERS:
+            return command, words[index + 1:], local
+        option_args = _WRAPPER_OPTION_ARGS.get(command, set())
+        lookup_only = _WRAPPER_LOOKUP_ONLY_OPTIONS.get(command, set())
+        leading = _WRAPPER_LEADING_POSITIONALS.get(command, 0)
+        index += 1
+        # Options and (for sudo/env) assignments belong to the wrapper.  An
+        # option that only looks a name up (`command -v`) means the word after
+        # it is that name, never a command to execute.
+        while index < len(words):
+            value = words[index].value
+            assignment = _assignment(
+                _Token("word", value, words[index].raw, words[index].expandable)
+            )
+            if assignment:
+                local[assignment[0]] = assignment[1]
+                index += 1
+                continue
+            if value.startswith("-") and value != "-":
+                if value in lookup_only:
+                    return None, [], local
+                index += 1
+                if value in option_args and index < len(words):
                     index += 1
-                    continue
-                if value.startswith("-"):
-                    index += 1
-                    if value in {"-u", "-g", "-h", "-p", "-C", "--user", "--group", "--host", "--prompt", "--chdir"} and index < len(words):
-                        index += 1
-                    continue
-                break
-            continue
-        return command, words[index + 1:], local
+                continue
+            break
+        # `timeout 5 tee …`: the duration is not the command.
+        while leading > 0 and index < len(words):
+            index += 1
+            leading -= 1
     return None, [], local
 
 
@@ -455,9 +541,20 @@ def _redirections(tokens: tuple[_Token, ...]) -> tuple[list[tuple[str, ShellWord
                     malformed = True
                 continue
             target = tokens[index]
-            if operator in _OUTPUT_REDIRECTIONS:
+            # `>&word` is a descriptor duplication only when word is a
+            # descriptor number or `-`; Bash treats any other word as a
+            # stdout+stderr *file* redirect, so `printf x >& /etc/hosts`
+            # overwrites /etc/hosts.  `2>&1`, `exec 3>&1`, `>&-` stay dups.
+            # `<&` is always a duplication (no file-redirect spelling).
+            duplication = operator in {">&", "<&"} and (
+                target.value == "-" or target.value.isdigit()
+            )
+            if operator in _OUTPUT_REDIRECTIONS or (
+                operator == ">&" and not duplication
+            ):
                 sinks.append((operator, ShellWord(target.value, target.raw, target.expandable)))
-            # >& and <& duplicate/close descriptors; <, <<, <<< are reads.
+            # <, <<, <<< are reads; >& / <& are duplications when the target
+            # is a descriptor.
             index += 1
             continue
         if token.kind == "word":
@@ -579,12 +676,89 @@ def _in_place_targets(command: str, args: list[ShellWord]) -> list[ShellWord]:
     return operands if inplace else []
 
 
+def _nested_command_payloads(command_name: str | None, args: list[ShellWord]) -> list[str]:
+    """Return commands a wrapper/primitive executes, as re-lexable script text.
+
+    Only the wrappers whose argument *is* a command are covered here; the shell
+    ``-c`` payload and interpreter ``-e``/``-c`` scripts are gated by their own
+    rules in ``tools.approval`` and are not duplicated.
+    """
+    if not command_name:
+        return []
+    if command_name == "eval":
+        payload = " ".join(arg.value for arg in args).strip()
+        return [payload] if payload else []
+    if command_name == "xargs":
+        # The invoked command follows xargs' own options; a payload that starts
+        # with an option (no command) is xargs' default `echo`, so skip it.
+        index = 0
+        option_args = _WRAPPER_OPTION_ARGS["xargs"]
+        while index < len(args):
+            value = args[index].value
+            if value == "--":
+                index += 1
+                break
+            if value.startswith("-") and value != "-":
+                index += 1
+                if value in option_args and index < len(args):
+                    index += 1
+                continue
+            break
+        payload = " ".join(arg.value for arg in args[index:]).strip()
+        return [payload] if payload else []
+    if command_name == "find":
+        payloads: list[str] = []
+        index = 0
+        while index < len(args):
+            if args[index].value not in _FIND_EXEC_PRIMARIES:
+                index += 1
+                continue
+            index += 1
+            inner: list[str] = []
+            while index < len(args) and args[index].value not in {";", "+"}:
+                inner.append(args[index].value)
+                index += 1
+            index += 1  # step past the terminator
+            payload = " ".join(inner).strip()
+            if payload:
+                payloads.append(payload)
+        return payloads
+    return []
+
+
+def _split_string_payloads(words: list[ShellWord]) -> list[str]:
+    """`env -S 'tee ~/.bashrc'` / `--split-string` executes the split string.
+
+    ``env`` is unwrapped by ``_command_and_args``, which consumes ``-S`` *and*
+    its argument as an option pair — correct for a plain command word, but it
+    swallows the command when the option's argument is the script itself.
+    Scan the raw words for the payload instead, before that unwrapping.
+    """
+    if not words:
+        return []
+    if words[0].value.rsplit("/", 1)[-1].lower() != "env":
+        return []
+    payloads: list[str] = []
+    index = 1
+    while index < len(words):
+        value = words[index].value
+        if value in {"-S", "--split-string"}:
+            if index + 1 < len(words):
+                payloads.append(words[index + 1].value)
+            index += 2
+            continue
+        if value.startswith("--split-string="):
+            payloads.append(value.split("=", 1)[1])
+        index += 1
+    return payloads
+
+
 def _sink(operation: str, word: ShellWord, assignments: dict[str, ShellWord]) -> ShellWriteSink:
     resolved = _resolve_word(word, assignments)
     return ShellWriteSink(operation, resolved.value, resolved.expandable, False)
 
 
-def iter_shell_write_sinks(command: str) -> Iterator[ShellWriteSink]:
+def iter_shell_write_sinks(command: str, *, _depth: int = 0) -> Iterator[ShellWriteSink]:
     """Yield command-owned file write destinations without executing *command*.
 
     One sink per destination, in script order, each attributed to the simple
@@ -650,7 +824,22 @@ def iter_shell_write_sinks(command: str) -> Iterator[ShellWriteSink]:
         for target in targets:
             yield _sink(operation, target, scope)
 
+        # Wrappers whose argument is itself a command (`eval`, `xargs`, `find
+        # -exec`, `env -S`): recurse on the payload so a write behind them
+        # keeps its own sink instead of vanishing with the wrapper's word.
+        payloads = _nested_command_payloads(command_name, args)
+        payloads.extend(_split_string_payloads(words))
+        if payloads and _depth >= _MAX_SHELL_EFFECT_DEPTH:
+            # Deeper than we are willing to walk (`eval eval eval …`): report
+            # an unresolved sink rather than dropping the payload, so the
+            # caller still fails closed.
+            saw_writer = True
+            yield ShellWriteSink("shell", None, ambiguous=True)
+        elif payloads:
+            for payload in payloads:
+                yield from iter_shell_write_sinks(payload, _depth=_depth + 1)
+
     for nested in lexed.nested_scripts:
-        yield from iter_shell_write_sinks(nested)
+        yield from iter_shell_write_sinks(nested, _depth=_depth)
     if lexed.malformed and saw_writer:
         yield ShellWriteSink("shell", None, ambiguous=True)
