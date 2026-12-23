@@ -174,11 +174,11 @@ The following patterns trigger approval prompts (defined in `tools/approval.py`)
 | `python -e` / `perl -e` / `ruby -e` / `node -c` | Script execution via `-e`/`-c` flag |
 | `curl ... \| sh` / `wget ... \| sh` | Pipe remote content to shell |
 | `bash <(curl ...)` / `sh <(wget ...)` | Execute remote script via process substitution |
-| `tee` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via tee |
-| `>` / `>>` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via redirection |
+| `tee` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via tee (only when the sensitive path is one of `tee`'s own destinations) |
+| `>` / `>>` / `>\|` / `&>` to `/etc/`, `~/.ssh/`, `~/.hermes/.env` | Overwrite sensitive file via redirection (only when the redirection belongs to the command writing it) |
 | `xargs rm` | xargs with rm |
 | `find -exec rm` / `find -delete` | Find with destructive actions |
-| `cp`/`mv`/`install` to `/etc/` | Copy/move file into system config |
+| `cp`/`mv`/`install` to `/etc/` | Copy/move file into system config (destination operand only) |
 | `sed -i` / `sed --in-place` on `/etc/` | In-place edit of system config |
 | `pkill`/`killall` hermes/gateway | Self-termination prevention |
 | `gateway run` with `&`/`disown`/`nohup`/`setsid` | Prevents starting gateway outside service manager |
@@ -190,6 +190,71 @@ The following patterns trigger approval prompts (defined in `tools/approval.py`)
 :::info
 **Container bypass**: When running in `docker`, `singularity`, `modal`, `daytona`, or `vercel_sandbox` backends, dangerous command checks are **skipped** because the container itself is the security boundary. Destructive commands inside a container can't harm the host.
 :::
+
+### Command-Scoped Sensitive Writes
+
+Sensitive-path writes are not pattern-matched against the whole command string. They are classified per shell command: `tools/shell_effects.py` (`iter_shell_write_sinks`) walks the script as a lexer, attributes each write destination to the command that owns it, and only then is that destination matched against the sensitive-path list (`/etc/`, `/private/{etc,var,tmp,home}/`, `/dev/sd*`, `~/.ssh/`, `~/.hermes/.env`, `~/.hermes/config.yaml`, shell rc files, `~/.netrc`/`.pgpass`/`.npmrc`/`.pypirc`, and project `.env`/`config.yaml`).
+
+The consequence: a sensitive path that is only **read** never triggers approval, even when the same script writes somewhere else.
+
+```bash
+# Safe: the only write destination is /tmp/evidence.txt.
+# `cat ~/.ssh/config` reads a sensitive path, it does not own a sink.
+printf evidence | tee /tmp/evidence.txt
+cat ~/.ssh/config
+
+# Safe: the redirection belongs to `cat`, and its target is /tmp/evidence.txt.
+cat ~/.ssh/config > /tmp/evidence.txt
+
+# Safe: cp's source operand is not a destination.
+cp ~/.ssh/config /tmp/evidence.txt
+```
+
+What is treated as a write destination:
+
+| Construct | Destinations considered |
+|-----------|------------------------|
+| `tee` | every non-option operand (`-a`, `--output-error=…`, `-` skipped; `--` ends options) |
+| `>` `>>` `>\|` `&>` `&>>` `<>` | the target of the redirection, including `2>`-style fd prefixes |
+| `<` `<<` `<<<` `>&` `<&` | nothing — input redirection and fd duplication are not path writes |
+| `cp` / `mv` / `install` | the final operand, or `-t` / `--target-directory`; every operand for `install -d` |
+| `sed` / `perl` / `ruby` | in-place targets only (`-i`, `-i.bak`, `--in-place`, `-pi`, …), skipping the program operand |
+| `command` `exec` `nohup` `setsid` `time` `sudo` `env` | unwrapped — the wrapped command's destinations count |
+
+Script structure is respected: newline, `;`, `&`, `&&`, `||`, `|`, `|&`, `( )`, and `{ }` all end the current command unit, so one command's operand cannot become another command's destination. Quoting is respected too — `tee '/tmp/a;still-a-file'` is one operand, not two commands, and a wholly single-quoted operand such as `tee '$HOME/.ssh/authorized_keys'` is a literal relative filename, not a home expansion.
+
+Variables are resolved conservatively:
+
+- `DEST=/tmp/x; printf y > "$DEST"` — the destination resolves to `/tmp/x` and stays safe.
+- `DEST=~/.bashrc; printf y > "$DEST"` — resolves to a sensitive path and prompts.
+- `$HOME` and `$HERMES_HOME` are kept symbolic so the path matcher still recognises them (quoted `"${HOME}/…"` resolves; an unquoted `${…}` is tokenized as a brace group and lands in **unresolved**, which is still fail-closed).
+- A destination that depends on anything else — a command substitution (`> "$(mktemp)"`), an unresolved parameter (`> "$LOG"`), or a variable assigned in another scope — is **unresolved**.
+
+Two fail-closed descriptions cover the cases the lexer cannot prove, and both require approval:
+
+| Description | Trigger | Example |
+|-------------|---------|---------|
+| `unresolved write destination` | the destination depends on a parameter, command substitution, or backtick the detector cannot evaluate | `printf evidence > "$LOG"`, `printf evidence \| tee "$DEST"`, `printf evidence > "$(mktemp)"` |
+| `ambiguous shell write syntax` | the write syntax itself is unparseable — unterminated quote, missing redirection target, a stray backslash | `printf evidence \| tee "unterminated`, `printf evidence >` |
+
+:::note Budgeting for the fallback
+`unresolved write destination` is deliberately wider than the sensitive-path list: it also fires for a redirect into an ordinary variable such as `echo hi > "$LOG"`, which the previous string-based rules auto-approved. If you have scripts like that, either inline the literal path or expect an approval prompt. This is current behavior, not a promise about future tuning.
+:::
+
+:::warning Limits of this classification
+The shell effect lexer is a focused lexer, not a full Bash parser. `iter_shell_write_sinks` does not unwrap `xargs`, `find -exec`, or `eval`, so a sensitive write reached through one of those wrappers is **not** seen by the sensitive-path classifier and is not gated by it:
+
+```bash
+xargs tee ~/.ssh/authorized_keys                       # no sink from this classifier
+find /tmp -exec cp /tmp/a ~/.ssh/authorized_keys \;    # no sink from this classifier
+eval 'tee ~/.bashrc'                                   # no sink from this classifier
+```
+
+`bash -c`/`sh -c` payloads and `python3 -c "open(p,'w')"` are still gated, but by the shell `-c`/heredoc and interpreter `-e`/`-c` rules listed in the table above rather than by the sink classifier. The approval gate as a whole remains a mistake-catcher, not a boundary (see `SECURITY.md` §2.4 in the repository).
+
+One string-level rule also remains: the legacy `> /etc/` pattern still matches the operator text anywhere in the command, so a quoted literal such as `echo "see > /etc/hosts"` can still prompt as `overwrite system config` even though no write happens. That residual false positive is limited to `/etc/` and `/dev/sd*`; the other sensitive-path families are classified structurally.
+:::
+
 
 ### Approval Flow (CLI)
 
