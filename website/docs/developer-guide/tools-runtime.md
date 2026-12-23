@@ -187,12 +187,13 @@ The terminal tool integrates a dangerous-command approval system defined in `too
    - Recursive deletes (`rm -rf`)
    - Filesystem formatting (`mkfs`, `dd`)
    - SQL destructive operations (`DROP TABLE`, `DELETE FROM` without `WHERE`)
-   - System config overwrites (`> /etc/`)
    - Service manipulation (`systemctl stop`)
    - Remote code execution (`curl | sh`)
    - Fork bombs, process kills, etc.
 
-2. **Detection** — before executing any terminal command, `detect_dangerous_command(command)` checks against all patterns.
+   Sensitive-path writes are **not** in that list. They are classified structurally by `_detect_sensitive_write_effect()` in the same module, which runs before the regex list and consumes `tools/shell_effects.iter_shell_write_sinks()`: a path is a write target only if the command that owns the write operator names it. A sensitive path read elsewhere in the script (`cat ~/.ssh/config` after a `tee` to `/tmp`) is not a sink and no longer triggers approval. See [Command-Scoped Sensitive Writes](../user-guide/security.md#command-scoped-sensitive-writes) for the ownership rules, the reserved variable handling, and the two fail-closed descriptions (`unresolved write destination`, `ambiguous shell write syntax`). The classifier is a focused lexer: writes behind `xargs`/`find -exec`/`eval`, wrapper option forms (`time -p`, `nohup -q`, `command -v`, `exec -a`, `setsid --wait`), single-line keyword units (`for …; do tee …`, `if …; then tee …`), and the `>&` spelling produce no sink — those gaps are listed with examples in the same section.
+
+2. **Detection** — before executing any terminal command, `detect_dangerous_command(command)` runs the command-scoped sensitive-write classifier first, then checks against all patterns.
 
 3. **Approval prompt** — if a match is found:
    - **CLI mode** — an interactive prompt asks the user to approve, deny, or allow permanently

@@ -5,6 +5,69 @@ keeps command/list/pipeline ownership, quoting, and redirections separate so a
 path used by one command cannot become the destination of another command.
 Unsupported expansion in a proven write destination is reported as unknown;
 callers can fail closed at the approval boundary.
+
+What it does and does not claim
+-------------------------------
+The unit of attribution is one simple command inside one list/pipeline/compound
+expression, not the command string.  ``;``, newlines, ``&&``/``||``/``&``,
+``|``/``|&``, ``( )``, ``{ }`` all end the current unit, so
+
+    printf evidence | tee /tmp/evidence
+    cat ~/.ssh/config
+
+yields one sink (``tee`` -> ``/tmp/evidence``).  The later ``cat`` contributes
+no sink: a read path is not a write destination.  Same for
+``cat ~/.ssh/config > /tmp/evidence`` (the sink is ``/tmp/evidence``), for a
+``cp``/``sed`` source operand, and for ``<``, ``<<``, ``<<<``, ``>&``/``<&``
+(input/fd operations).
+
+Sinks are collected per command, and only for commands whose write destination
+is recoverable from arguments alone: ``tee`` (every non-option operand),
+``cp``/``mv``/``install`` (the final operand or ``-t``/``--target-directory``,
+plus every operand for ``install -d``), and ``sed``/``perl``/``ruby`` in
+in-place mode (``-i``/``--in-place`` targets, skipping the program operand).
+Output redirections (``>``, ``>>``, ``>|``, ``&>``, ``&>>``, ``<>``, including
+``2>``-style fd prefixes) are sinks for whichever command owns them.
+``command``/``exec``/``nohup``/``setsid``/``time``/``sudo``/``env`` prefixes are
+unwrapped and their assignments joined into the same scope; ``sudo``/``env``
+consume their own options, the other five only skip the bare keyword word, so
+``time -p tee …`` or ``nohup -q tee …`` leave the flag as the command word and
+yield nothing.  ``nice``/``timeout``/``stdbuf`` are not wrapper words at all.
+
+Known limits (deliberate, documented rather than guessed):
+
+- A parameter is resolved only from a literal same-scope assignment
+  (``DEST=/tmp/x; tee "$DEST"``) and only within the units that share that
+  assignment's scope; ``$HOME``/``$HERMES_HOME`` are kept symbolic so the
+  downstream path matcher can still recognise them.  Anything else — command
+  substitution, backticks, ``${...}`` forms the resolver cannot prove, or a
+  variable assigned in an outer/parallel scope — is yielded with
+  ``expandable=True``, and the caller fails closed.
+- Writing through a wrapper the lexer does not model — ``xargs``, ``find
+  -exec``, ``eval``, or an interpreter script (``python -c "open(...).write"``)
+  — produces no sink here.  ``bash -c``/``sh -c`` payloads and interpreter
+  ``-e``/``-c`` scripts are gated by the separate shell-``-c``/heredoc and
+  interpreter rules, but ``xargs``/``find -exec``/``eval`` are NOT covered
+  anywhere: a sensitive write behind one of those wrappers is not detected.
+  Widening this lexer to unwrap them is a known gap, not a design choice.
+- Shell keywords are not separators.  ``do``, ``then``, ``else``, ``elif``,
+  ``while``, ``until``, and ``!`` are lexed as ordinary words, so they become
+  the command word of their own unit and hide the command that follows them in
+  the same unit: ``for f in a; do tee ~/.bashrc; done`` and
+  ``if true; then tee ~/.bashrc; fi`` yield no sink, while the newline spelling
+  (``then``/``do`` alone on its unit) does.  Function bodies inherit this.
+- ``>&`` is in the fd-duplication set, so ``printf x >& /etc/hosts`` — a real
+  overwrite in Bash — yields no sink.  ``&>``/``&>>``/``>``/``>>``/``>|``/``<>``
+  are sinks.
+- A wholly single-quoted operand keeps its literal ``$``/``~`` text and is
+  prefixed with ``./`` so ``tee '$HOME/x'`` is treated as a relative filename
+  rather than a home expansion.
+- Malformed input never silently drops a write: an unterminated quote, a
+  redirection operator with no target, or a trailing backslash sets
+  ``malformed``, and once a writer has been seen the traversal ends with an
+  ``ambiguous=True`` sink so the caller can fail closed.  A malformed operand
+  that still resolves (``> '/etc/hosts`` with no closing quote) keeps its
+  concrete path instead — the specific sink is yielded first and wins.
 """
 
 from __future__ import annotations
@@ -522,7 +585,15 @@ def _sink(operation: str, word: ShellWord, assignments: dict[str, ShellWord]) ->
 
 
 def iter_shell_write_sinks(command: str) -> Iterator[ShellWriteSink]:
-    """Yield command-owned file write destinations without executing *command*."""
+    """Yield command-owned file write destinations without executing *command*.
+
+    One sink per destination, in script order, each attributed to the simple
+    command (or compound-command redirection) that owns it.  Reads and fd
+    duplications yield nothing.  Sinks whose destination the lexer cannot
+    prove are yielded with ``expandable=True``; unparseable write syntax is
+    yielded with ``ambiguous=True``.  Callers must treat both as fail-closed
+    (see ``tools.approval._detect_sensitive_write_effect``).
+    """
     lexed = _lex(command)
     assignments: dict[str, ShellWord] = {}
     saw_writer = False

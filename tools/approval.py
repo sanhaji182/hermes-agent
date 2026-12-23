@@ -2,6 +2,9 @@
 
 This module is the single source of truth for the dangerous command system:
 - Pattern detection (DANGEROUS_PATTERNS, detect_dangerous_command)
+- Command-scoped sensitive-write classification (tools/shell_effects.py,
+  _detect_sensitive_write_effect) — see that function's docstring for the
+  ownership rules; it runs before DANGEROUS_PATTERNS
 - Per-session approval state (thread-safe, keyed by session_key)
 - Approval prompting (CLI interactive + gateway async)
 - Smart approval via auxiliary LLM (auto-approve low-risk commands)
@@ -844,6 +847,17 @@ DANGEROUS_PATTERNS = [
     # Catch the operations that stop, restart, or unload it.
     (r'\blaunchctl\s+(stop|kickstart|bootout|unload|kill|disable|remove)\b.*\b(hermes|ai\.hermes)\b', "stop/restart hermes launchd service (kills running agents)"),
 
+    # Sensitive-path writes used to live here as regex rules: tee/redirection,
+    # cp/mv/install destination, and sed/perl/ruby in-place edits. Those rules
+    # matched the write operator and a sensitive path anywhere in the script,
+    # so an unrelated later `cat ~/.ssh/config` turned a safe `/tmp` write into
+    # a false positive. They are now classified per shell command:
+    # _detect_sensitive_write_effect() in this module over
+    # tools/shell_effects.iter_shell_write_sinks(), which decides ownership of
+    # each write destination before the path is matched. Do not re-add
+    # sensitive-path write rules to DANGEROUS_PATTERNS — a regex cannot tell
+    # which command owns a path.
+    #
     # Interpreter heredocs are handled by _execution_flag_findings() alongside
     # inline-exec flags; keep only shell heredocs regex-based here.
     # Shell execution via heredoc — `bash <<'EOF' ... EOF` runs arbitrary
@@ -2183,7 +2197,40 @@ def _sensitive_write_description(operation: str, target: str) -> str | None:
 
 
 def _detect_sensitive_write_effect(command: str) -> tuple:
-    """Detect sensitive writes without correlating across shell commands."""
+    """Detect sensitive writes without correlating across shell commands.
+
+    Classification is command-scoped, not string-scoped: each write sink is
+    attributed to the shell command that owns it (see
+    ``tools.shell_effects.iter_shell_write_sinks``) and only that sink's
+    destination is matched against the sensitive-path fragments. A sensitive
+    path that is merely *read* (``cat ~/.ssh/config``, ``< ~/.ssh/config``, a
+    source operand of ``cp``/``sed``) is never a sink, so its presence
+    elsewhere in the same script no longer makes an unrelated ``tee`` or
+    redirection dangerous.
+
+    Two conservative fallbacks keep protection where the lexer cannot prove a
+    destination:
+
+    - ``ambiguous shell write syntax`` — the write operator itself is not
+      parseable (unterminated quote, missing redirection target, a ``>`` on a
+      malformed word, or unbalanced brace). Fails closed.
+    - ``unresolved write destination`` — the destination depends on a
+      parameter, command substitution, or backtick the detector cannot
+      evaluate. Fails closed, including for non-sensitive variables such as
+      ``echo x > "$LOG"``; only literals and same-scope literal variable
+      assignments are resolved.
+
+    Both fallbacks are intentional: an unresolvable destination is treated as
+    if it pointed at a sensitive path.
+
+    Known gaps of the underlying lexer (documented in ``tools.shell_effects``
+    and the security docs, not covered by this function): a write behind
+    ``xargs``/``find -exec``/``eval``, a wrapper that consumes an option before
+    the wrapped command (``time -p``, ``nohup -q``, ``command -v``, ``exec -a``,
+    ``setsid --wait``), a keyword-prefixed unit (``for …; do tee …``,
+    ``if …; then tee …``), and the ``>&`` redirection spelling produce no sink
+    and therefore no finding here.
+    """
     normalized = _normalize_command_for_detection(command)
     for sink in iter_shell_write_sinks(normalized):
         if sink.ambiguous:
