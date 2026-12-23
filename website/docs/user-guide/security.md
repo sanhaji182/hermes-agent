@@ -216,12 +216,14 @@ What is treated as a write destination:
 |-----------|------------------------|
 | `tee` | every non-option operand (`-a`, `--output-error=…`, `-` skipped; `--` ends options) |
 | `>` `>>` `>\|` `&>` `&>>` `<>` | the target of the redirection, including `2>`-style fd prefixes |
-| `<` `<<` `<<<` `>&` `<&` | nothing — input redirection and fd duplication are not path writes |
+| `<` `<<` `<<<` `>&` `<&` | nothing — input redirection and fd duplication are not path writes (this also covers the legacy `>& file` spelling, which is not detected) |
 | `cp` / `mv` / `install` | the final operand, or `-t` / `--target-directory`; every operand for `install -d` |
 | `sed` / `perl` / `ruby` | in-place targets only (`-i`, `-i.bak`, `--in-place`, `-pi`, …), skipping the program operand |
-| `command` `exec` `nohup` `setsid` `time` `sudo` `env` | unwrapped — the wrapped command's destinations count |
+| `command` `exec` `nohup` `setsid` `time` `sudo` `env` | the keyword is skipped and the wrapped command's destinations count; `sudo`/`env` consume their own options, the other five only skip the bare keyword (see the limits below) |
 
 Script structure is respected: newline, `;`, `&`, `&&`, `||`, `|`, `|&`, `( )`, and `{ }` all end the current command unit, so one command's operand cannot become another command's destination. Quoting is respected too — `tee '/tmp/a;still-a-file'` is one operand, not two commands, and a wholly single-quoted operand such as `tee '$HOME/.ssh/authorized_keys'` is a literal relative filename, not a home expansion.
+
+Shell **keywords** are not separators: `do`, `then`, `else`, `elif`, `while`, `until`, and `!` are lexed as ordinary words, so they become the command word of their unit. See the limits below for what that costs.
 
 Variables are resolved conservatively:
 
@@ -242,7 +244,9 @@ Two fail-closed descriptions cover the cases the lexer cannot prove, and both re
 :::
 
 :::warning Limits of this classification
-The shell effect lexer is a focused lexer, not a full Bash parser. `iter_shell_write_sinks` does not unwrap `xargs`, `find -exec`, or `eval`, so a sensitive write reached through one of those wrappers is **not** seen by the sensitive-path classifier and is not gated by it:
+The shell effect lexer is a focused lexer, not a full Bash parser, and it can only gate a write it can attribute to a command it recognises. Three gaps matter for hosts that rely on this gate:
+
+**1. Wrappers it does not model.** `iter_shell_write_sinks` does not unwrap `xargs`, `find -exec`, or `eval`, so a sensitive write reached through one of those wrappers is **not** seen by the sensitive-path classifier and is not gated by it:
 
 ```bash
 xargs tee ~/.ssh/authorized_keys                       # no sink from this classifier
@@ -250,9 +254,23 @@ find /tmp -exec cp /tmp/a ~/.ssh/authorized_keys \;    # no sink from this class
 eval 'tee ~/.bashrc'                                   # no sink from this classifier
 ```
 
+The same applies to wrapper *options*: `time -p`, `command -v`, `exec -a x`, `setsid --wait`, `nohup -q` and `env -S` leave the wrapper's own flag as the command word, so the wrapped command is never reached. `sudo` and `env` do consume their options (and `sudo`/`env` assignments join the same scope), and `nice`/`timeout`/`stdbuf` are not wrapper words at all.
+
+**2. Shell keywords are not separators.** `for`/`if`/`while`/`until`/`!` bodies only yield sinks when the keyword descends to its own unit, i.e. when it is alone on its unit (`then`, `do` on their own line). In the compact single-line spelling the keyword becomes the command word and the write is lost:
+
+```bash
+for f in a; do tee ~/.bashrc; done     # no sink — `do` is read as the command
+if true; then tee ~/.bashrc; fi        # no sink — `then` is read as the command
+if true<newline>then<newline>tee ~/.bashrc<newline>fi   # gated: `tee` is its own unit
+```
+
+A brace group, subshell, or `case` arm that puts the write in its own unit is still gated (`{ tee ~/.bashrc; }`, `( tee ~/.bashrc )`, `case x in x) tee ~/.bashrc;; esac`). Function bodies inherit the same keyword behaviour.
+
+**3. `>&` is treated as a descriptor duplication.** `printf x >& /etc/hosts` is a real overwrite in Bash, but `>&` is in the lexer's fd-duplication set, so it yields no sink and no approval prompt. `&>`, `&>>`, `>`, `>>`, `>|`, and `<>` are all sinks; `>&` is not.
+
 `bash -c`/`sh -c` payloads and `python3 -c "open(p,'w')"` are still gated, but by the shell `-c`/heredoc and interpreter `-e`/`-c` rules listed in the table above rather than by the sink classifier. The approval gate as a whole remains a mistake-catcher, not a boundary (see `SECURITY.md` §2.4 in the repository).
 
-One string-level rule also remains: the legacy `> /etc/` pattern still matches the operator text anywhere in the command, so a quoted literal such as `echo "see > /etc/hosts"` can still prompt as `overwrite system config` even though no write happens. That residual false positive is limited to `/etc/` and `/dev/sd*`; the other sensitive-path families are classified structurally.
+One string-level rule also remains: the legacy `> /etc/` pattern still matches the operator text anywhere in the command, so a quoted literal such as `echo "see > /etc/hosts"` can still prompt as `overwrite system config` even though no write happens. That residual false positive is limited to `/etc/` and `/dev/sd*`; the other sensitive-path families are classified structurally. Because it is a plain text match it also fires inside comments (`printf x # > /etc/hosts`), and it does not cover `/etc` written without a trailing slash — `tee /etc`, `cp /tmp/a /etc`, and `printf x > /etc` all stay unflagged, as they did before this classifier.
 :::
 
 

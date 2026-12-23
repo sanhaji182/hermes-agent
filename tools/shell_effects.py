@@ -29,7 +29,10 @@ in-place mode (``-i``/``--in-place`` targets, skipping the program operand).
 Output redirections (``>``, ``>>``, ``>|``, ``&>``, ``&>>``, ``<>``, including
 ``2>``-style fd prefixes) are sinks for whichever command owns them.
 ``command``/``exec``/``nohup``/``setsid``/``time``/``sudo``/``env`` prefixes are
-unwrapped and their assignments joined into the same scope.
+unwrapped and their assignments joined into the same scope; ``sudo``/``env``
+consume their own options, the other five only skip the bare keyword word, so
+``time -p tee …`` or ``nohup -q tee …`` leave the flag as the command word and
+yield nothing.  ``nice``/``timeout``/``stdbuf`` are not wrapper words at all.
 
 Known limits (deliberate, documented rather than guessed):
 
@@ -47,6 +50,15 @@ Known limits (deliberate, documented rather than guessed):
   interpreter rules, but ``xargs``/``find -exec``/``eval`` are NOT covered
   anywhere: a sensitive write behind one of those wrappers is not detected.
   Widening this lexer to unwrap them is a known gap, not a design choice.
+- Shell keywords are not separators.  ``do``, ``then``, ``else``, ``elif``,
+  ``while``, ``until``, and ``!`` are lexed as ordinary words, so they become
+  the command word of their own unit and hide the command that follows them in
+  the same unit: ``for f in a; do tee ~/.bashrc; done`` and
+  ``if true; then tee ~/.bashrc; fi`` yield no sink, while the newline spelling
+  (``then``/``do`` alone on its unit) does.  Function bodies inherit this.
+- ``>&`` is in the fd-duplication set, so ``printf x >& /etc/hosts`` — a real
+  overwrite in Bash — yields no sink.  ``&>``/``&>>``/``>``/``>>``/``>|``/``<>``
+  are sinks.
 - A wholly single-quoted operand keeps its literal ``$``/``~`` text and is
   prefixed with ``./`` so ``tee '$HOME/x'`` is treated as a relative filename
   rather than a home expansion.

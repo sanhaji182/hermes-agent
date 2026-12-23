@@ -2222,6 +2222,14 @@ def _detect_sensitive_write_effect(command: str) -> tuple:
 
     Both fallbacks are intentional: an unresolvable destination is treated as
     if it pointed at a sensitive path.
+
+    Known gaps of the underlying lexer (documented in ``tools.shell_effects``
+    and the security docs, not covered by this function): a write behind
+    ``xargs``/``find -exec``/``eval``, a wrapper that consumes an option before
+    the wrapped command (``time -p``, ``nohup -q``, ``command -v``, ``exec -a``,
+    ``setsid --wait``), a keyword-prefixed unit (``for …; do tee …``,
+    ``if …; then tee …``), and the ``>&`` redirection spelling produce no sink
+    and therefore no finding here.
     """
     normalized = _normalize_command_for_detection(command)
     for sink in iter_shell_write_sinks(normalized):
