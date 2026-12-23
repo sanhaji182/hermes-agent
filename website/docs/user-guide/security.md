@@ -261,7 +261,12 @@ The same applies to wrapper *options*: `time -p`, `command -v`, `exec -a x`, `se
 ```bash
 for f in a; do tee ~/.bashrc; done     # no sink — `do` is read as the command
 if true; then tee ~/.bashrc; fi        # no sink — `then` is read as the command
-if true<newline>then<newline>tee ~/.bashrc<newline>fi   # gated: `tee` is its own unit
+
+# gated: `then` and `tee` each get their own unit
+if true
+then
+tee ~/.bashrc
+fi
 ```
 
 A brace group, subshell, or `case` arm that puts the write in its own unit is still gated (`{ tee ~/.bashrc; }`, `( tee ~/.bashrc )`, `case x in x) tee ~/.bashrc;; esac`). Function bodies inherit the same keyword behaviour.
