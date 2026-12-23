@@ -323,6 +323,155 @@ class TestTeePattern:
             assert key is None
 
 
+class TestSensitivePathCommandSemantics:
+    """Sensitive paths are dangerous only when owned by a write operation.
+
+    These cases intentionally mix safe evidence writes and sensitive reads in
+    one shell script.  A detector must classify command effects, not correlate
+    an earlier mutator with an unrelated path token later in the script.
+    """
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param(
+                """printf evidence | tee /tmp/hermes-evidence.txt
+cat ~/.ssh/config""",
+                id="tee-then-read-newline",
+            ),
+            pytest.param(
+                """cat ~/.ssh/config
+printf evidence | tee /tmp/hermes-evidence.txt""",
+                id="read-then-tee-newline",
+            ),
+            pytest.param(
+                "printf evidence | tee /tmp/hermes-evidence.txt; cat ~/.ssh/config",
+                id="semicolon",
+            ),
+            pytest.param(
+                "printf evidence | tee /tmp/hermes-evidence.txt && cat ~/.ssh/config",
+                id="and-list",
+            ),
+            pytest.param(
+                "false || printf evidence | tee /tmp/hermes-evidence.txt; "
+                "cat ~/.ssh/config",
+                id="or-list",
+            ),
+            pytest.param(
+                "printf evidence | tee /tmp/hermes-evidence.txt | cat ~/.ssh/config",
+                id="pipeline-stages",
+            ),
+            pytest.param(
+                "{ printf evidence | tee /tmp/hermes-evidence.txt; "
+                "cat \"$HOME/.ssh/config\"; }",
+                id="brace-compound-command",
+            ),
+            pytest.param(
+                "(cat \"${HOME}/.ssh/config\"; "
+                "printf evidence > '/tmp/hermes evidence.txt')",
+                id="subshell-and-quoted-safe-redirect",
+            ),
+            pytest.param(
+                "cat \"$HOME/.ssh/config\" > \"/tmp/hermes evidence.txt\"",
+                id="sensitive-read-to-safe-redirect",
+            ),
+            pytest.param(
+                "EVIDENCE=/tmp/hermes-evidence.txt; "
+                "printf evidence | tee \"$EVIDENCE\"; "
+                "cat \"$HOME/.ssh/config\"",
+                id="resolved-safe-variable",
+            ),
+            pytest.param(
+                "printf evidence | tee '$HOME/.ssh/authorized_keys'",
+                id="single-quoted-home-is-literal",
+            ),
+        ],
+    )
+    def test_sensitive_reads_and_non_sensitive_writes_are_safe(self, command):
+        dangerous, key, desc = detect_dangerous_command(command)
+        assert dangerous is False, (
+            f"a sensitive read was mislabeled as a write: {key!r} ({desc!r})"
+        )
+        assert key is None
+        assert desc is None
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param(
+                "printf evidence | tee ~/.ssh/authorized_keys",
+                id="tee-sensitive-path",
+            ),
+            pytest.param(
+                "printf evidence | tee -a \"${HOME}/.ssh/authorized_keys\"",
+                id="tee-append-quoted-symbolic-home",
+            ),
+            pytest.param(
+                "printf evidence | tee /tmp/evidence ~/.ssh/authorized_keys",
+                id="tee-second-destination-sensitive",
+            ),
+            pytest.param(
+                "printf evidence > ~/.ssh/authorized_keys",
+                id="redirect-overwrite-sensitive",
+            ),
+            pytest.param(
+                "printf evidence >> \"${HERMES_HOME}/.env\"",
+                id="redirect-append-quoted-hermes-home",
+            ),
+            pytest.param(
+                "{ printf evidence; } > \"${HOME}/.bashrc\"",
+                id="compound-command-sensitive-redirect",
+            ),
+            pytest.param(
+                "printf evidence | tee ~/.ssh/authorized_keys | wc -c",
+                id="pipeline-sensitive-write",
+            ),
+            pytest.param(
+                "printf first > /tmp/evidence; "
+                "printf second > ~/.ssh/authorized_keys",
+                id="semicolon-sensitive-write",
+            ),
+            pytest.param(
+                """printf first > /tmp/evidence
+printf second > ~/.ssh/authorized_keys""",
+                id="newline-sensitive-write",
+            ),
+            pytest.param(
+                "DEST=~/.ssh/authorized_keys; printf evidence > \"$DEST\"",
+                id="resolved-sensitive-variable",
+            ),
+            pytest.param(
+                "printf evidence | tee \"$DEST\"",
+                id="unresolved-tee-destination",
+            ),
+            pytest.param(
+                "printf evidence > \"$DEST\"",
+                id="unresolved-redirect-destination",
+            ),
+        ],
+    )
+    def test_definite_or_unresolved_sensitive_writes_are_dangerous(self, command):
+        dangerous, key, desc = detect_dangerous_command(command)
+        assert dangerous is True, f"write escaped approval: {command!r}"
+        assert isinstance(key, str) and key
+        assert isinstance(desc, str) and desc
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "rm -rf /tmp/hermes-regression-target",
+            "git reset --hard HEAD",
+            "find /tmp/hermes-regression-target -delete",
+            "docker compose down",
+        ],
+    )
+    def test_existing_destructive_commands_remain_dangerous(self, command):
+        dangerous, key, desc = detect_dangerous_command(command)
+        assert dangerous is True
+        assert isinstance(key, str) and key
+        assert isinstance(desc, str) and desc
+
+
 class TestHermesConfigWriteProtection:
     """Terminal-side pairing for the file_tools write_file/patch deny on
     ~/.hermes/config.yaml (#14639). config.yaml IS the security policy
@@ -490,6 +639,117 @@ class TestSensitiveInPlaceEditPattern:
         dangerous, key, desc = detect_dangerous_command("sed -i 's/a/b/' notes.txt")
         assert dangerous is False
         assert key is None
+
+
+class TestCommandScopedSensitiveWrites:
+    """Sensitive reads must not become write sinks of unrelated commands."""
+
+    @pytest.mark.parametrize("separator", ["\n", "; ", " && ", " || ", " | "])
+    def test_safe_tee_then_sensitive_read_not_correlated(self, separator):
+        command = f"printf evidence | tee /tmp/evidence{separator}cat ~/.ssh/config"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_quoted_separator_stays_in_tee_operand(self):
+        dangerous, key, _ = detect_dangerous_command("printf x | tee '/tmp/a;still-a-file'")
+        assert dangerous is False
+        assert key is None
+
+    def test_compound_commands_keep_write_ownership(self):
+        command = "{ printf x | tee /tmp/evidence; cat ~/.ssh/config; }"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_sensitive_second_tee_operand_is_detected(self):
+        dangerous, key, _ = detect_dangerous_command(
+            "printf x | command tee -a /tmp/evidence ~/.ssh/authorized_keys"
+        )
+        assert dangerous is True
+        assert key == "overwrite system file via tee"
+
+    def test_tee_double_dash_destination_is_detected(self):
+        dangerous, key, _ = detect_dangerous_command("printf x | tee -- ~/.bashrc")
+        assert dangerous is True
+        assert key == "overwrite system file via tee"
+
+    def test_tee_option_argument_is_not_a_destination(self):
+        command = "printf x | tee --output-error=warn /tmp/evidence; cat ~/.ssh/config"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_unresolved_tee_destination_requires_approval(self):
+        dangerous, key, _ = detect_dangerous_command('printf x | tee "$DEST"')
+        assert dangerous is True
+        assert key == "unresolved write destination"
+
+    def test_literal_same_scope_assignment_resolves_safe_destination(self):
+        command = 'DEST=/tmp/evidence; printf x | tee "$DEST"'
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize("target", ["$DEST", "$HOME/.ssh/authorized_keys"])
+    def test_single_quoted_variable_text_is_a_literal_safe_filename(self, target):
+        command = f"printf x | tee '{target}'"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_command_substitution_destination_requires_approval(self):
+        dangerous, key, _ = detect_dangerous_command('printf x | tee "$(compute_dest)"')
+        assert dangerous is True
+        assert key == "unresolved write destination"
+
+    def test_malformed_tee_requires_approval(self):
+        dangerous, key, _ = detect_dangerous_command('printf x | tee "unterminated')
+        assert dangerous is True
+        assert key == "ambiguous shell write syntax"
+
+    def test_safe_redirect_then_sensitive_read_not_correlated(self):
+        command = "printf x > /tmp/evidence; cat ~/.ssh/config"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_sensitive_read_with_safe_output_is_safe(self):
+        command = "cat ~/.ssh/config > /tmp/evidence"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize("operator", [">", ">>", ">|", "2>", "&>", "&>>", "<>"])
+    def test_sensitive_output_redirections_are_detected(self, operator):
+        dangerous, key, _ = detect_dangerous_command(
+            f"printf x {operator} ~/.ssh/authorized_keys"
+        )
+        assert dangerous is True
+        assert key == "overwrite system file via redirection"
+
+    def test_input_redirection_from_sensitive_path_is_safe(self):
+        assert detect_dangerous_command("cat < ~/.ssh/config") == (False, None, None)
+
+    def test_fd_duplication_is_not_a_path_write(self):
+        assert detect_dangerous_command("printf x 2>&1") == (False, None, None)
+
+    def test_unresolved_redirect_requires_approval(self):
+        dangerous, key, _ = detect_dangerous_command('printf x > "$DEST"')
+        assert dangerous is True
+        assert key == "unresolved write destination"
+
+    @pytest.mark.parametrize("separator", ["\n", "; ", " && ", " || ", " | "])
+    def test_copy_then_sensitive_read_not_correlated(self, separator):
+        command = f"cp source /tmp/evidence{separator}cat ~/.ssh/config"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_sensitive_copy_source_safe_destination_is_safe(self):
+        assert detect_dangerous_command(
+            "cp ~/.ssh/config /tmp/evidence"
+        ) == (False, None, None)
+
+    def test_copy_target_directory_is_detected(self):
+        dangerous, key, _ = detect_dangerous_command("cp -t ~/.ssh /tmp/key")
+        assert dangerous is True
+        assert key == "copy/move file into sensitive credential/SSH/shell-rc path"
+
+    def test_in_place_edit_then_sensitive_read_not_correlated(self):
+        command = "sed -i 's/a/b/' /tmp/evidence; cat ~/.ssh/config"
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    def test_nested_sensitive_write_is_detected(self):
+        dangerous, key, _ = detect_dangerous_command(
+            "printf '%s' \"$(printf x | tee ~/.ssh/authorized_keys)\""
+        )
+        assert dangerous is True
+        assert key == "overwrite system file via tee"
 
 
 class TestWindowsAbsolutePathFolding:

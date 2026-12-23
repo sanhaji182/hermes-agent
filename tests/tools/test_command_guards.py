@@ -97,6 +97,30 @@ class TestTirithAllowSafeCommand:
         assert result["approved"] is True
 
     @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_safe_tee_then_sensitive_read_does_not_prompt(self, mock_tirith):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        callback = MagicMock(return_value="deny")
+        result = check_all_command_guards(
+            "printf evidence | tee /tmp/evidence\ncat ~/.ssh/config",
+            "local",
+            approval_callback=callback,
+        )
+        assert result["approved"] is True
+        callback.assert_not_called()
+
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_tee_write_prompts(self, mock_tirith):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        callback = MagicMock(return_value="deny")
+        result = check_all_command_guards(
+            "printf x | tee ~/.ssh/authorized_keys",
+            "local",
+            approval_callback=callback,
+        )
+        assert result["approved"] is False
+        callback.assert_called_once()
+
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
     def test_noninteractive_skips_external_scan(self, mock_tirith):
         result = check_all_command_guards("echo hello", "local")
         assert result["approved"] is True
@@ -152,6 +176,60 @@ class TestTirithAllowDangerous:
         cb.assert_called_once()
         # allow_permanent should be True (no tirith warning)
         assert cb.call_args[1]["allow_permanent"] is True
+
+
+class TestSensitivePathWriteApprovalBoundary:
+    """The combined guard prompts for writes, never for unrelated reads."""
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf evidence | tee /tmp/evidence.txt\ncat ~/.ssh/config",
+            "cat ~/.ssh/config; printf evidence > /tmp/evidence.txt",
+            "printf evidence | tee /tmp/evidence.txt | cat ~/.ssh/config",
+        ],
+    )
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_read_with_safe_write_does_not_prompt(
+        self, mock_tirith, command
+    ):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        cb = MagicMock(return_value="deny")
+
+        with patch.object(approval_module, "_get_approval_mode", return_value="manual"):
+            result = check_all_command_guards(
+                command, "local", approval_callback=cb
+            )
+
+        assert result["approved"] is True
+        cb.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "printf evidence | tee ~/.ssh/authorized_keys",
+            "printf evidence > ~/.ssh/authorized_keys",
+            "{ printf evidence; } >> \"${HERMES_HOME}/.env\"",
+            "printf evidence | tee /tmp/evidence ~/.ssh/authorized_keys | wc -c",
+            "printf evidence > /tmp/evidence; printf x > ~/.bashrc",
+            "printf evidence > /tmp/evidence\nprintf x > ~/.ssh/authorized_keys",
+        ],
+    )
+    @patch(_TIRITH_PATCH, return_value=_tirith_result("allow"))
+    def test_sensitive_write_is_denied_without_approval(
+        self, mock_tirith, command
+    ):
+        os.environ["HERMES_INTERACTIVE"] = "1"
+        cb = MagicMock(return_value="deny")
+
+        with patch.object(approval_module, "_get_approval_mode", return_value="manual"):
+            result = check_all_command_guards(
+                command, "local", approval_callback=cb
+            )
+
+        assert result["approved"] is False
+        cb.assert_called_once()
+        assert cb.call_args.kwargs["allow_permanent"] is True
 
 
 # ---------------------------------------------------------------------------
