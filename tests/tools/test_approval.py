@@ -774,6 +774,58 @@ class TestCommandScopedSensitiveWrites:
     def test_descriptor_duplication_is_still_not_a_sink(self, command):
         assert detect_dangerous_command(command) == (False, None, None)
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # GNU xargs takes these only as an *attached* argument (`-i{}`,
+            # `-l2`, `--replace=STR`), so the bare spelling leaves the next
+            # word as the command it runs.
+            pytest.param("xargs -i tee ~/.bashrc", id="xargs-i-bare"),
+            pytest.param("xargs -l tee ~/.bashrc", id="xargs-l-bare"),
+            pytest.param("xargs -e tee ~/.bashrc", id="xargs-e-bare"),
+            pytest.param("xargs --replace tee ~/.bashrc", id="xargs-replace-bare"),
+            pytest.param("xargs --max-lines tee ~/.bashrc", id="xargs-max-lines-bare"),
+            pytest.param("xargs --eof tee ~/.bashrc", id="xargs-eof-bare"),
+            # a separate-word flag still consumes its argument, then the command
+            pytest.param("xargs -E EOF tee ~/.bashrc", id="xargs-E-arg"),
+            pytest.param("xargs -a /tmp/f tee ~/.bashrc", id="xargs-a-arg"),
+            pytest.param(
+                "xargs --process-slot-var V tee ~/.bashrc", id="xargs-slot-var-arg"
+            ),
+        ],
+    )
+    def test_xargs_optional_argument_flags_keep_the_command(self, command):
+        """A bare optional-arg flag must not swallow the command it runs."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"write behind xargs escaped: {command!r}"
+        assert isinstance(key, str) and key
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("xargs -i echo {}", id="xargs-echo"),
+            pytest.param("xargs -i tee /tmp/out.txt", id="xargs-safe-dest"),
+            pytest.param("xargs -i -t tee /tmp/o.txt", id="xargs-safe-dest-flags"),
+        ],
+    )
+    def test_xargs_optional_argument_flags_do_not_invent_sinks(self, command):
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("sudo env -S 'tee ~/.bashrc'", id="sudo-env-S"),
+            pytest.param("timeout 5 env -S 'tee ~/.bashrc'", id="timeout-env-S"),
+            pytest.param("nice -n 5 env -S 'tee ~/.bashrc'", id="nice-env-S"),
+            pytest.param("sudo nice -n 5 env -S 'tee ~/.bashrc'", id="chain-env-S"),
+        ],
+    )
+    def test_env_split_string_behind_a_wrapper_chain_is_still_gated(self, command):
+        """`env -S` payload survives any wrapper chain in front of it."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"env -S payload escaped a wrapper chain: {command!r}"
+        assert isinstance(key, str) and key
+
     def test_tee_double_dash_destination_is_detected(self):
         dangerous, key, _ = detect_dangerous_command("printf x | tee -- ~/.bashrc")
         assert dangerous is True

@@ -131,10 +131,14 @@ _WRAPPER_OPTION_ARGS = {
     "nice": {"-n", "--adjustment"},
     "timeout": {"-s", "--signal", "-k", "--kill-after"},
     "stdbuf": {"-i", "-o", "-e", "--input", "--output", "--error"},
+    # Only flags that take a *separate* word belong here.  GNU xargs accepts
+    # several arguments only in attached form (`-i{}`, `-l2`, `--replace=STR`),
+    # so the bare spelling does NOT consume the next word: `xargs -i tee f`
+    # runs `tee`, it does not treat `tee` as the replacement string.
     "xargs": {
-        "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a", "-i", "-l",
-        "--replace", "--max-lines", "--max-args", "--max-procs", "--max-chars",
-        "--delimiter", "--eof", "--arg-file",
+        "-I", "-L", "-n", "-P", "-s", "-d", "-E", "-a",
+        "--max-args", "--max-procs", "--max-chars",
+        "--delimiter", "--arg-file", "--process-slot-var",
     },
 }
 # Leading positional words a wrapper consumes before the real command:
@@ -733,13 +737,40 @@ def _split_string_payloads(words: list[ShellWord]) -> list[str]:
     its argument as an option pair — correct for a plain command word, but it
     swallows the command when the option's argument is the script itself.
     Scan the raw words for the payload instead, before that unwrapping.
+
+    The ``env`` word need not be first: any chain of wrappers in front of it
+    (``sudo env -S …``, ``timeout 5 env -S '…'``, ``nice -n 5 env -S '…'``)
+    reaches the same payload, so skip the wrappers' own words/options first.
     """
     if not words:
         return []
-    if words[0].value.rsplit("/", 1)[-1].lower() != "env":
+    index = 0
+    # Walk the wrapper chain in front of `env`, consuming each wrapper's own
+    # options (and `timeout`'s leading duration) exactly as execution would.
+    while index < len(words):
+        word = words[index].value.rsplit("/", 1)[-1].lower()
+        if word == "env":
+            break
+        if word not in _WRAPPERS:
+            return []
+        option_args = _WRAPPER_OPTION_ARGS.get(word, set())
+        leading = _WRAPPER_LEADING_POSITIONALS.get(word, 0)
+        index += 1
+        while index < len(words):
+            value = words[index].value
+            if value.startswith("-") and value != "-":
+                index += 1
+                if value in option_args and index < len(words):
+                    index += 1
+                continue
+            break
+        while leading > 0 and index < len(words):
+            index += 1
+            leading -= 1
+    if index >= len(words):
         return []
     payloads: list[str] = []
-    index = 1
+    index += 1
     while index < len(words):
         value = words[index].value
         if value in {"-S", "--split-string"}:

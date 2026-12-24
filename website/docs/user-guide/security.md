@@ -221,7 +221,7 @@ What is treated as a write destination:
 | `cp` / `mv` / `install` | the final operand, or `-t` / `--target-directory`; every operand for `install -d` |
 | `sed` / `perl` / `ruby` | in-place targets only (`-i`, `-i.bak`, `--in-place`, `-pi`, …), skipping the program operand |
 | `command` `exec` `nohup` `setsid` `time` `nice` `timeout` `stdbuf` `sudo` `env` | the wrapper is unwrapped, its own options/assignments consumed, and the wrapped command's destinations count (`command -v`/`-V` only resolve a name and yield nothing) |
-| `eval` `xargs` `find -exec`/`-execdir`/`-ok`/`-okdir` `env -S` | the payload is re-lexed recursively, so a write behind the wrapper still yields its own sink |
+| `eval` `xargs` `find -exec`/`-execdir`/`-ok`/`-okdir` `env -S` | the payload is re-lexed recursively, so a write behind the wrapper still yields its own sink. `xargs` flags that take a *separate* word (`-I`, `-L`, `-n`, `-P`, `-s`, `-d`, `-E`, `-a`, `--max-args`, `--max-procs`, `--max-chars`, `--delimiter`, `--arg-file`, `--process-slot-var`) consume it; the optional-argument flags (`-i`, `-l`, `-e`, `--replace`, `--max-lines`, `--eof`) are attached-only, so `xargs -i tee ~/.bashrc` still runs `tee` |
 
 Script structure is respected: newline, `;`, `&`, `&&`, `||`, `|`, `|&`, `( )`, and `{ }` all end the current command unit, so one command's operand cannot become another command's destination. Quoting is respected too — `tee '/tmp/a;still-a-file'` is one operand, not two commands, and a wholly single-quoted operand such as `tee '$HOME/.ssh/authorized_keys'` is a literal relative filename, not a home expansion.
 
