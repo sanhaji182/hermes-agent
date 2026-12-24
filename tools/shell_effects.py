@@ -42,7 +42,13 @@ Wrappers whose argument *is* a command are re-lexed recursively so the write
 behind them keeps its own sink: ``eval``, ``xargs``, ``find -exec``/``-execdir``/
 ``-ok``/``-okdir`` (up to the ``;`` or ``+`` terminator), and ``env -S``.  A
 payload nested more than four wrappers deep is reported as an unresolved sink
-rather than dropped.  Reserved words in command position (``do``, ``then``,
+rather than dropped.  `find`'s ``{}`` placeholder is the path `find` matched,
+which the lexer cannot see — a command that *writes* to it (``tee {}``,
+``cp /tmp/key {}``, ``sed -i 's/a/b/' {}``, ``{}.bak``) is therefore re-labelled
+as an unresolved destination and fails closed, while a read-only ``-exec cat {}``
+has no sink at all.  There is deliberately no exemption for a scratch search
+root: ``find /tmp -name x`` can match a symlink to ``/etc/sudoers``, and
+``tee``/``sed -i`` follow it.  Reserved words in command position (``do``, ``then``,
 ``else``, ``elif``, ``!``, ``if``, ``for``, ``while``, ``until``, ``case``,
 ``select``, ``function``, ``done``, ``fi``, ``esac``) are dropped from the unit
 they introduce or close, so ``for f in a; do tee ~/.bashrc; done`` and
@@ -150,6 +156,15 @@ _WRAPPER_LOOKUP_ONLY_OPTIONS = {"command": {"-v", "-V"}}
 # nested command is re-lexed from its raw words, so a write behind -exec keeps
 # its own sink.  Terminators: `;` (as a word) or `+`.
 _FIND_EXEC_PRIMARIES = {"-exec", "-execdir", "-ok", "-okdir"}
+# `find` substitutes the matched path for `{}` before running its `-exec`
+# command, so the placeholder stands for a path the lexer cannot see (the
+# search root and its predicates do not prove what was matched — a match under
+# /tmp can still be a symlink to /etc/sudoers).  Rewrite the placeholder to a
+# parameter the resolver cannot prove so the ordinary
+# ``expandable=True`` / ``unresolved write destination`` fail-closed path
+# handles it, without inventing a new sink kind.
+_FIND_PLACEHOLDER = "{}"
+_FIND_PLACEHOLDER_UNKNOWN = "$__FIND_EXEC_MATCH__"
 _MAX_SHELL_EFFECT_DEPTH = 4
 _ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=(.*)", re.DOTALL)
 _PARAMETER_RE = re.compile(r"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))")
@@ -253,6 +268,13 @@ def _scan_backticks(command: str, start: int) -> tuple[int | None, str | None]:
 
 
 def _operator_at(command: str, index: int) -> str | None:
+    # `{}` is find's substitution placeholder.  Bash only treats a bare `{`/`}`
+    # as a brace-group reserved word in command position; as an *argument* the
+    # two characters arrive literally (`find -exec tee {} +` passes `{}` to
+    # find).  Lexing it as the `{`+`}` operator pair silently drops it from the
+    # argument list, which is how a write to the matched path lost its sink.
+    if command.startswith("{}", index):
+        return None
     for operator in ("&>>", "<<<", "&&", "||", "|&", ">>", ">|", "&>", "<>", "<<", ">&", "<&"):
         if command.startswith(operator, index):
             return operator
@@ -293,6 +315,14 @@ def _lex(command: str) -> _Lexed:
             char = command[index]
             if char.isspace() or _operator_at(command, index):
                 break
+            # `find -exec cmd {} +` hands the literal two-character token `{}`
+            # to the command; it is not the `{`+`}` brace-group operator pair.
+            # Consume both characters as word text so the placeholder survives
+            # into the argument list and can be attributed as a write target.
+            if command.startswith("{}", index):
+                value.append("{}")
+                index += 2
+                continue
             if char == "\\":
                 if index + 1 >= len(command):
                     malformed = True
@@ -680,6 +710,23 @@ def _in_place_targets(command: str, args: list[ShellWord]) -> list[ShellWord]:
     return operands if inplace else []
 
 
+def _placeholder_targets(payload: str) -> str:
+    """Rewrite find's ``{}`` placeholder in a re-lexed -exec payload.
+
+    ``find`` substitutes the matched path for ``{}`` before exec'ing, and the
+    lexer cannot see that path: the search root proves nothing (a match under
+    ``/tmp`` can still be a symlink to ``/etc/sudoers``, and ``tee`` follows
+    symlinks).  Rewrite the placeholder to a parameter the resolver cannot
+    prove so the ordinary ``expandable=True`` path reports it as
+    ``unresolved write destination`` and the caller fails closed.  A
+    read-only ``-exec cat {}`` still yields no sink at all, so it stays
+    allowed.
+    """
+    if _FIND_PLACEHOLDER not in payload:
+        return payload
+    return payload.replace(_FIND_PLACEHOLDER, _FIND_PLACEHOLDER_UNKNOWN)
+
+
 def _nested_command_payloads(command_name: str | None, args: list[ShellWord]) -> list[str]:
     """Return commands a wrapper/primitive executes, as re-lexable script text.
 
@@ -725,7 +772,7 @@ def _nested_command_payloads(command_name: str | None, args: list[ShellWord]) ->
             index += 1  # step past the terminator
             payload = " ".join(inner).strip()
             if payload:
-                payloads.append(payload)
+                payloads.append(_placeholder_targets(payload))
         return payloads
     return []
 

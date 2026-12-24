@@ -22,6 +22,7 @@ from tools.approval import (
     load_permanent,
     prompt_dangerous_approval,
 )
+from tools.shell_effects import iter_shell_write_sinks
 
 
 class TestApprovalModeParsing:
@@ -517,6 +518,98 @@ class TestFindExecFullPathRm:
         dangerous, key, desc = detect_dangerous_command("find . -name '*.py' -print")
         assert dangerous is False
         assert key is None
+
+
+class TestFindExecPlaceholderTarget:
+    """`find -exec … {} …` writes to whichever path `find` matched.
+
+    `{}` stands for a path the lexer cannot see, so a write to it is
+    unknowable and must fail closed.  There is deliberately no "scratch search
+    root" exemption: a match under `/tmp` can be a symlink to `/etc/sudoers`.
+    """
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("find ~ -name authorized_keys -exec tee {} +", id="tee-home-plus"),
+            pytest.param(
+                "find ~ -name authorized_keys -exec tee {} \\;", id="tee-home-semicolon"
+            ),
+            pytest.param(
+                "find /home -name authorized_keys -exec tee {} +", id="tee-home-dir"
+            ),
+            pytest.param("find / -name authorized_keys -exec tee {} +", id="tee-root"),
+            pytest.param("find /root/.ssh -type f -exec tee {} +", id="tee-root-ssh"),
+            pytest.param(
+                "find ~/.ssh -name '*.pub' -exec cp /tmp/key {} \\;", id="copy-over-match"
+            ),
+            pytest.param("find / -name sudoers -exec tee {} +", id="tee-sudoers"),
+            pytest.param("find /etc -name passwd -exec tee {} +", id="tee-etc"),
+            pytest.param("find ~ -name authorized_keys -execdir tee {} +", id="execdir"),
+            pytest.param("find ~ -name authorized_keys -ok tee {} \\;", id="ok"),
+            pytest.param("find . -exec tee {} +", id="relative-root"),
+            pytest.param("find -exec tee {} +", id="no-root"),
+        ],
+    )
+    def test_placeholder_write_target_fails_closed(self, command):
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"write to find's match escaped: {command!r}"
+        assert isinstance(key, str) and key
+
+    def test_placeholder_reported_as_the_unresolved_destination(self):
+        """The sink names the placeholder, not the matched path or a program."""
+        dangerous, key, _ = detect_dangerous_command(
+            "find ~ -name authorized_keys -exec tee {} +"
+        )
+        assert dangerous is True
+        assert key == "unresolved write destination"
+
+    def test_in_place_sed_placeholder_attributes_the_placeholder(self):
+        """`sed -i … {}` wrote the placeholder, not the sed program string.
+
+        Regression: the in-place rule reported the *program* operand
+        (`s/ssh-rsa/…`) as the target, so the gate passed by coincidence and
+        the approval text would have named the wrong file.
+        """
+        sinks = list(iter_shell_write_sinks("find ~/.ssh -exec sed -i 's/a/b/' {} +"))
+        assert [sink.operation for sink in sinks] == ["in-place-sed"]
+        assert sinks[0].target != "s/a/b/"
+        assert sinks[0].expandable is True
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("find /tmp -name x -exec tee /tmp/evidence.txt +", id="explicit-safe"),
+            pytest.param("find /tmp -name x -exec cat {} +", id="read-only"),
+        ],
+    )
+    def test_explicit_destination_and_read_only_stay_allowed(self, command):
+        """No placeholder write target => no prompt.
+
+        A read (`cat {}`) has no sink at all, and an explicit non-sensitive
+        destination is proven safe and stays allowed.
+        """
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("find /tmp -name x -exec tee {} +", id="scratch-root-placeholder"),
+            pytest.param("find /var/tmp -name x -exec tee {} +", id="var-tmp-root"),
+            pytest.param("find /tmp -exec sed -i 's/a/b/' {} +", id="scratch-root-sed"),
+        ],
+    )
+    def test_scratch_root_placeholder_still_fails_closed(self, command):
+        """A scratch search root does not prove the matched path is scratch.
+
+        `find /tmp -name x` can match a symlink that points at
+        `/etc/sudoers`, and `tee` / `sed -i` follow it — so the root alone is
+        not evidence of a safe destination.  Deliberately no root-based
+        exemption: the placeholder stays unresolvable.
+        """
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"scratch-root placeholder write escaped: {command!r}"
+        assert key == "unresolved write destination"
 
 
 class TestSensitiveRedirectPattern:
