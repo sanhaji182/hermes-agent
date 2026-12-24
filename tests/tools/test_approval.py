@@ -665,6 +665,167 @@ class TestCommandScopedSensitiveWrites:
         assert dangerous is True
         assert key == "overwrite system file via tee"
 
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("for f in a; do tee ~/.bashrc; done", id="for-do"),
+            pytest.param("while read l; do tee ~/.bashrc; done", id="while-do"),
+            pytest.param("until false; do tee ~/.bashrc; done", id="until-do"),
+            pytest.param("if true; then tee ~/.bashrc; fi", id="if-then"),
+            pytest.param("if false; then :; else tee ~/.bashrc; fi", id="else"),
+            pytest.param(
+                "if false; then :; elif true; then tee ~/.bashrc; fi", id="elif"
+            ),
+            pytest.param("! tee ~/.bashrc", id="negation"),
+            pytest.param("for f in a; do cp /tmp/x /etc/hosts; done", id="for-cp"),
+            pytest.param(
+                "for f in a; do sed -i 's/a/b/' /etc/hosts; done", id="for-sed-inplace"
+            ),
+            pytest.param("for f in a; do printf x > /etc/hosts; done", id="for-redirect"),
+            pytest.param("f() { tee ~/.bashrc; }", id="function-body"),
+        ],
+    )
+    def test_reserved_word_bodies_keep_their_write_sink(self, command):
+        """A reserved word in command position is not the command.
+
+        `do`/`then`/`else`/`!` introduce the command they guard, so the write
+        cannot be lost behind them.
+        """
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"write behind a shell keyword escaped: {command!r}"
+        assert isinstance(key, str) and key
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            "for f in a; do cat ~/.ssh/config; done",
+            "while read l; do cat ~/.ssh/config; done",
+            "if true; then echo hi; fi",
+            "for f in done; do echo $f; done",
+            "echo then",
+            "for f in /tmp/*; do cat ~/.ssh/config > /tmp/evidence; done",
+        ],
+    )
+    def test_reserved_words_do_not_invent_sinks(self, command):
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("time -p tee ~/.bashrc", id="time-option"),
+            pytest.param("nohup -q tee ~/.bashrc", id="nohup-option"),
+            pytest.param("exec -a foo tee ~/.bashrc", id="exec-option"),
+            pytest.param("setsid --wait tee ~/.bashrc", id="setsid-option"),
+            pytest.param("timeout -s KILL 5 tee ~/.bashrc", id="timeout-option"),
+            pytest.param("timeout 5 tee ~/.bashrc", id="timeout-duration"),
+            pytest.param("nice -n 5 tee ~/.bashrc", id="nice-option"),
+            pytest.param("stdbuf -o0 tee ~/.bashrc", id="stdbuf-option"),
+            pytest.param("sudo -u root tee ~/.bashrc", id="sudo-option"),
+            pytest.param("env -i tee ~/.bashrc", id="env-option"),
+            pytest.param("env FOO=1 tee ~/.bashrc", id="env-assignment"),
+            pytest.param("env -S 'tee ~/.bashrc'", id="env-split-string"),
+            pytest.param("xargs tee ~/.ssh/authorized_keys", id="xargs"),
+            pytest.param("xargs -I {} tee ~/.bashrc", id="xargs-option"),
+            pytest.param(
+                "find /tmp -name x -exec tee ~/.ssh/authorized_keys +", id="find-exec-plus"
+            ),
+            pytest.param(
+                "find /tmp -exec tee ~/.ssh/authorized_keys \\;", id="find-exec-semicolon"
+            ),
+            pytest.param("eval 'tee ~/.bashrc'", id="eval-string"),
+            pytest.param("eval tee ~/.bashrc", id="eval-words"),
+        ],
+    )
+    def test_wrapper_and_primitive_payloads_keep_their_write_sink(self, command):
+        """Wrappers that execute their argument must not hide the write."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"write behind a wrapper escaped: {command!r}"
+        assert isinstance(key, str) and key
+
+    def test_command_lookup_option_executes_nothing(self):
+        """`command -v tee ~/.bashrc` only resolves a name."""
+        assert detect_dangerous_command("command -v tee ~/.bashrc") == (False, None, None)
+
+    def test_deeply_nested_payload_fails_closed(self):
+        dangerous, key, _ = detect_dangerous_command(
+            "eval eval eval eval eval tee ~/.bashrc"
+        )
+        assert dangerous is True
+        assert key == "ambiguous shell write syntax"
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("printf x >& /etc/hosts", id="etc"),
+            pytest.param("printf x >& ~/.bashrc", id="bashrc"),
+            pytest.param("printf x >& ~/.ssh/authorized_keys", id="ssh-key"),
+        ],
+    )
+    def test_bash_redirect_both_file_spelling_is_a_sink(self, command):
+        """Bash treats `>& file` (non-descriptor) as stdout+stderr redirect."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True
+        assert isinstance(key, str) and key
+
+    @pytest.mark.parametrize(
+        "command",
+        ["printf x 2>&1", "exec 3>&1", "printf x >&2 /etc/hosts", "make 2>&1 | tee build.log"],
+    )
+    def test_descriptor_duplication_is_still_not_a_sink(self, command):
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            # GNU xargs takes these only as an *attached* argument (`-i{}`,
+            # `-l2`, `--replace=STR`), so the bare spelling leaves the next
+            # word as the command it runs.
+            pytest.param("xargs -i tee ~/.bashrc", id="xargs-i-bare"),
+            pytest.param("xargs -l tee ~/.bashrc", id="xargs-l-bare"),
+            pytest.param("xargs -e tee ~/.bashrc", id="xargs-e-bare"),
+            pytest.param("xargs --replace tee ~/.bashrc", id="xargs-replace-bare"),
+            pytest.param("xargs --max-lines tee ~/.bashrc", id="xargs-max-lines-bare"),
+            pytest.param("xargs --eof tee ~/.bashrc", id="xargs-eof-bare"),
+            # a separate-word flag still consumes its argument, then the command
+            pytest.param("xargs -E EOF tee ~/.bashrc", id="xargs-E-arg"),
+            pytest.param("xargs -a /tmp/f tee ~/.bashrc", id="xargs-a-arg"),
+            pytest.param(
+                "xargs --process-slot-var V tee ~/.bashrc", id="xargs-slot-var-arg"
+            ),
+        ],
+    )
+    def test_xargs_optional_argument_flags_keep_the_command(self, command):
+        """A bare optional-arg flag must not swallow the command it runs."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"write behind xargs escaped: {command!r}"
+        assert isinstance(key, str) and key
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("xargs -i echo {}", id="xargs-echo"),
+            pytest.param("xargs -i tee /tmp/out.txt", id="xargs-safe-dest"),
+            pytest.param("xargs -i -t tee /tmp/o.txt", id="xargs-safe-dest-flags"),
+        ],
+    )
+    def test_xargs_optional_argument_flags_do_not_invent_sinks(self, command):
+        assert detect_dangerous_command(command) == (False, None, None)
+
+    @pytest.mark.parametrize(
+        "command",
+        [
+            pytest.param("sudo env -S 'tee ~/.bashrc'", id="sudo-env-S"),
+            pytest.param("timeout 5 env -S 'tee ~/.bashrc'", id="timeout-env-S"),
+            pytest.param("nice -n 5 env -S 'tee ~/.bashrc'", id="nice-env-S"),
+            pytest.param("sudo nice -n 5 env -S 'tee ~/.bashrc'", id="chain-env-S"),
+        ],
+    )
+    def test_env_split_string_behind_a_wrapper_chain_is_still_gated(self, command):
+        """`env -S` payload survives any wrapper chain in front of it."""
+        dangerous, key, _ = detect_dangerous_command(command)
+        assert dangerous is True, f"env -S payload escaped a wrapper chain: {command!r}"
+        assert isinstance(key, str) and key
+
     def test_tee_double_dash_destination_is_detected(self):
         dangerous, key, _ = detect_dangerous_command("printf x | tee -- ~/.bashrc")
         assert dangerous is True
